@@ -70,3 +70,7 @@ google-services.json
 *.tmp
 *.bak
 crashlytics-build.properties
+
+
+
+.kombai

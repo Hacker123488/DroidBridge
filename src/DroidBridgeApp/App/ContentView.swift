@@ -62,25 +62,7 @@ public struct ContentView: View {
             VStack(spacing: 0) {
                 if let device = viewModel.selectedDevice {
                     if device.connectionType == .usbMTP {
-                        VStack(spacing: 16) {
-                            Spacer()
-                            Image(systemName: "cable.connector.horizontal")
-                                .font(.system(size: 48))
-                                .foregroundColor(.accentColor)
-                            Text(device.name)
-                                .font(.title2)
-                                .fontWeight(.semibold)
-                            Text("MTP Device Connected")
-                                .font(.headline)
-                                .foregroundColor(.secondary)
-                            Text("Native passive USB discovery is active.\nFull file browsing, uploads and downloads will be enabled in Milestone 3.3.")
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 32)
-                            Spacer()
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        MTPDeviceDetailView(device: device, viewModel: viewModel)
                     } else {
                         // Path Header & Action Toolbar
                         HStack(spacing: 8) {
@@ -901,6 +883,212 @@ struct StorageItemRowView: View {
                     Label("Deselect All (Esc)", systemImage: "xmark.circle")
                 }
             }
+        }
+    }
+}
+
+// MARK: - Milestone 3.3: MTP Device Connection & Storage Discovery Detail View
+
+struct MTPDeviceDetailView: View {
+    let device: DeviceDescriptor
+    @Bindable var viewModel: AppViewModel
+    
+    var body: some View {
+        VStack(spacing: 0) {
+            switch viewModel.mtpConnectionStage {
+            case .disconnected:
+                VStack(spacing: 16) {
+                    Spacer()
+                    Image(systemName: "cable.connector.horizontal")
+                        .font(.system(size: 48))
+                        .foregroundColor(.accentColor)
+                    Text(device.name)
+                        .font(.title2)
+                        .fontWeight(.semibold)
+                    Text("Connection: \(device.connectionType.rawValue)")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    Text("USB interface is not claimed until you explicitly connect.\nEnsure your Android phone is unlocked and set to File Transfer (MTP).")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                    Button("Connect") {
+                        Task { await viewModel.connectSelectedMTPDevice() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                
+            case .openingUSBDevice,
+                 .openingMTPInterface,
+                 .claimingInterface,
+                 .openingPTPSession,
+                 .readingDeviceInfo,
+                 .discoveringStorage:
+                VStack(spacing: 16) {
+                    Spacer()
+                    ProgressView()
+                        .controlSize(.large)
+                    Text(device.name)
+                        .font(.headline)
+                    Text(viewModel.mtpConnectionStage.displayText)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                
+            case .connected:
+                if let session = viewModel.mtpSessionData {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            // Header + Disconnect
+                            HStack {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.title2)
+                                        .foregroundColor(.green)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(device.name)
+                                            .font(.title3)
+                                            .fontWeight(.semibold)
+                                        Text("MTP Session Active")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Button("Disconnect") {
+                                    Task { await viewModel.disconnectSelectedMTPDevice() }
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            .padding()
+                            .background(Color(NSColor.controlBackgroundColor))
+                            .cornerRadius(8)
+                            
+                            // Device Information
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Device Information")
+                                    .font(.headline)
+                                
+                                VStack(spacing: 8) {
+                                    MTPMetadataRow(label: "Manufacturer", value: session.deviceInfo.manufacturer.isEmpty ? "Unknown" : session.deviceInfo.manufacturer)
+                                    Divider()
+                                    MTPMetadataRow(label: "Model", value: session.deviceInfo.model.isEmpty ? device.model : session.deviceInfo.model)
+                                    Divider()
+                                    MTPMetadataRow(label: "Serial Number", value: session.deviceInfo.serialNumber.isEmpty ? device.id : session.deviceInfo.serialNumber)
+                                }
+                                .padding()
+                                .background(Color(NSColor.controlBackgroundColor))
+                                .cornerRadius(8)
+                            }
+                            
+                            // Storage Volumes
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Storage Volumes (\(session.storages.count))")
+                                    .font(.headline)
+                                
+                                ForEach(session.storages) { storage in
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        HStack {
+                                            Image(systemName: "internaldrive")
+                                                .font(.title3)
+                                                .foregroundColor(.accentColor)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(storage.displayTitle)
+                                                    .font(.subheadline)
+                                                    .fontWeight(.semibold)
+                                                Text("Storage ID: 0x\(String(storage.id, radix: 16, uppercase: true))")
+                                                    .font(.caption2)
+                                                    .foregroundColor(.secondary)
+                                            }
+                                            Spacer()
+                                            Text("\(storage.formattedFreeSpace) free of \(storage.formattedTotalCapacity)")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                        }
+                                        
+                                        if storage.maxCapacity > 0 {
+                                            let used = storage.maxCapacity >= storage.freeSpaceInBytes
+                                                ? Double(storage.maxCapacity - storage.freeSpaceInBytes)
+                                                : 0
+                                            ProgressView(value: used, total: Double(storage.maxCapacity))
+                                        }
+                                        
+                                        Divider()
+                                        
+                                        VStack(spacing: 6) {
+                                            MTPMetadataRow(label: "Volume Label", value: storage.volumeLabel.isEmpty ? "—" : storage.volumeLabel)
+                                            MTPMetadataRow(label: "Storage Description", value: storage.storageDescription.isEmpty ? "—" : storage.storageDescription)
+                                            MTPMetadataRow(label: "Storage Type", value: storage.storageTypeDescription)
+                                            MTPMetadataRow(label: "Filesystem Type", value: storage.filesystemTypeDescription)
+                                            MTPMetadataRow(label: "Access Capability", value: storage.accessCapabilityDescription)
+                                            MTPMetadataRow(label: "Total Capacity", value: storage.formattedTotalCapacity)
+                                            MTPMetadataRow(label: "Free Space", value: storage.formattedFreeSpace)
+                                        }
+                                    }
+                                    .padding()
+                                    .background(Color(NSColor.controlBackgroundColor))
+                                    .cornerRadius(8)
+                                }
+                            }
+                            
+                            Text("Storage discovery active. Folder browsing and file transfers will be added in Milestone 3.4.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(20)
+                    }
+                }
+                
+            case .failed(let message):
+                VStack(spacing: 16) {
+                    Spacer()
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 44))
+                        .foregroundColor(.orange)
+                    Text(device.name)
+                        .font(.title2)
+                        .fontWeight(.semibold)
+                    Text("MTP Connection Failed")
+                        .font(.headline)
+                    Text(viewModel.mtpErrorMessage ?? message)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 36)
+                    Button("Retry") {
+                        Task { await viewModel.connectSelectedMTPDevice() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct MTPMetadataRow: View {
+    let label: String
+    let value: String
+    
+    var body: some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Spacer()
+            Text(value)
+                .font(.caption)
+                .fontWeight(.medium)
+                .textSelection(.enabled)
         }
     }
 }

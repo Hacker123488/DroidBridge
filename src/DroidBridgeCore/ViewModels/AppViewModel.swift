@@ -62,13 +62,23 @@ public final class AppViewModel {
     public var showingMediaPreview: Bool = false
     public var activeMediaItem: StorageItem?
     
+    // MTP Session & Storage Discovery State (Milestone 3.3)
+    public var mtpConnectionStage: MTPConnectionStage = .disconnected
+    public var mtpSessionData: MTPDeviceSessionData?
+    public var mtpErrorMessage: String?
+    
     private var activeTransferTask: Task<Void, Never>?
     private var activeDiscoveryComposite: CompositeDeviceDiscoveryService?
     private var discoveryObservationTask: Task<Void, Never>?
     public let connectionManager: ConnectionManager
+    public let mtpConnectionService: MTPConnectionService
     
-    public init(connectionManager: ConnectionManager = ConnectionManager()) {
+    public init(
+        connectionManager: ConnectionManager = ConnectionManager(),
+        mtpConnectionService: MTPConnectionService = MTPConnectionService()
+    ) {
         self.connectionManager = connectionManager
+        self.mtpConnectionService = mtpConnectionService
     }
     
     // MARK: - Selected Items Helper
@@ -109,6 +119,12 @@ public final class AppViewModel {
             await connectToDevice(first)
         } else if let sel = selectedDevice, !devices.contains(where: { $0.id == sel.id }) {
             // Selected device was disconnected
+            if sel.connectionType == .usbMTP {
+                await mtpConnectionService.disconnect()
+                mtpConnectionStage = .disconnected
+                mtpSessionData = nil
+                mtpErrorMessage = nil
+            }
             selectedDevice = nil
             activeTransport = nil
             storageItems = []
@@ -123,6 +139,12 @@ public final class AppViewModel {
                 guard let self = self else { break }
                 self.devices = updatedDevices
                 if let sel = self.selectedDevice, !updatedDevices.contains(where: { $0.id == sel.id }) {
+                    if sel.connectionType == .usbMTP {
+                        await self.mtpConnectionService.disconnect()
+                        self.mtpConnectionStage = .disconnected
+                        self.mtpSessionData = nil
+                        self.mtpErrorMessage = nil
+                    }
                     self.selectedDevice = nil
                     self.activeTransport = nil
                     self.storageItems = []
@@ -133,19 +155,42 @@ public final class AppViewModel {
     }
     
     public func connectToDevice(_ device: DeviceDescriptor) async {
-        statusMessage = "Connecting to \(device.name)..."
         lastError = nil
         
-        // Milestone 3.2: MTP discovery is passive. File browsing is deferred to Milestone 3.3.
+        // Milestone 3.2/3.3: MTP discovery stays passive on device selection.
+        // USB device/interface opening happens ONLY when the user clicks Connect.
         if device.connectionType == .usbMTP {
             self.selectedDevice = device
             self.activeTransport = nil
             self.storageItems = []
             self.selectedItemIDs.removeAll()
-            self.statusMessage = "MTP device detected (\(device.name)). File browsing will be enabled in Milestone 3.3."
+            
+            let activeMTPID = await mtpConnectionService.currentDeviceID()
+            if activeMTPID == device.id, let existingSession = await mtpConnectionService.sessionData {
+                self.mtpSessionData = existingSession
+                self.mtpErrorMessage = nil
+                self.mtpConnectionStage = .connected
+                self.statusMessage = "MTP Connected (\(device.name))"
+            } else {
+                if activeMTPID != nil {
+                    await mtpConnectionService.disconnect()
+                }
+                self.mtpSessionData = nil
+                self.mtpErrorMessage = nil
+                self.mtpConnectionStage = .disconnected
+                self.statusMessage = "MTP device detected (\(device.name)). Click Connect to open session (Milestone 3.3)."
+            }
             return
         }
         
+        if await mtpConnectionService.currentDeviceID() != nil {
+            await mtpConnectionService.disconnect()
+        }
+        self.mtpSessionData = nil
+        self.mtpErrorMessage = nil
+        self.mtpConnectionStage = .disconnected
+        
+        statusMessage = "Connecting to \(device.name)..."
         do {
             let transport = try await connectionManager.connect(to: device)
             self.activeTransport = transport
@@ -156,6 +201,70 @@ public final class AppViewModel {
         } catch {
             self.statusMessage = "Connection failed: \(error.localizedDescription)"
             self.lastError = error.localizedDescription
+        }
+    }
+    
+    // MARK: - Explicit MTP Connection Lifecycle (Milestone 3.3)
+    
+    public func connectSelectedMTPDevice() async {
+        guard let device = selectedDevice, device.connectionType == .usbMTP else { return }
+        guard !mtpConnectionStage.isConnecting else { return }
+        
+        mtpErrorMessage = nil
+        lastError = nil
+        mtpSessionData = nil
+        mtpConnectionStage = .openingUSBDevice
+        statusMessage = "Connecting to MTP device \(device.name)..."
+        
+        let targetID = device.id
+        do {
+            let session = try await mtpConnectionService.connect(
+                deviceID: targetID,
+                onStageChange: { [weak self] newStage in
+                    await MainActor.run { [weak self] in
+                        guard let self = self, self.selectedDevice?.id == targetID else { return }
+                        self.mtpConnectionStage = newStage
+                        if newStage.isConnecting {
+                            self.statusMessage = newStage.displayText
+                        }
+                    }
+                },
+                onUnexpectedDisconnect: { [weak self] disconnectedID in
+                    await MainActor.run { [weak self] in
+                        guard let self = self, self.selectedDevice?.id == disconnectedID else { return }
+                        self.mtpSessionData = nil
+                        let msg = MTPError.deviceDisconnected.localizedDescription
+                        self.mtpErrorMessage = msg
+                        self.lastError = msg
+                        self.mtpConnectionStage = .failed(msg)
+                        self.statusMessage = msg
+                    }
+                }
+            )
+            
+            guard selectedDevice?.id == targetID else { return }
+            self.mtpSessionData = session
+            self.mtpErrorMessage = nil
+            self.mtpConnectionStage = .connected
+            self.statusMessage = "Connected to \(session.deviceInfo.model) (\(session.storages.count) storage volume(s))"
+        } catch {
+            guard selectedDevice?.id == targetID else { return }
+            let message = error.localizedDescription
+            self.mtpSessionData = nil
+            self.mtpErrorMessage = message
+            self.lastError = message
+            self.mtpConnectionStage = .failed(message)
+            self.statusMessage = "MTP connection failed: \(message)"
+        }
+    }
+    
+    public func disconnectSelectedMTPDevice() async {
+        await mtpConnectionService.disconnect()
+        self.mtpSessionData = nil
+        self.mtpErrorMessage = nil
+        self.mtpConnectionStage = .disconnected
+        if let device = selectedDevice, device.connectionType == .usbMTP {
+            self.statusMessage = "Disconnected from \(device.name)."
         }
     }
     

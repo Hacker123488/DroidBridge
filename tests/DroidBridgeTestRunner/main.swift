@@ -2175,6 +2175,420 @@ assertEqual(vm.currentPath, "/sdcard", "ViewModel current path initialized to /s
         }
     }
 
+    // MARK: - Milestone 3.3: Native MTP Connection, PTP Session & Storage Discovery Suite
+
+    private func encodePTPStringPayload(_ string: String) -> Data {
+        if string.isEmpty {
+            return Data([0])
+        }
+        let utf16Units = Array(string.utf16) + [0]
+        var data = Data([UInt8(utf16Units.count)])
+        for unit in utf16Units {
+            var le = unit.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    private func encodeUInt16ArrayPayload(_ items: [UInt16]) -> Data {
+        var data = Data()
+        var countLE = UInt32(items.count).littleEndian
+        withUnsafeBytes(of: &countLE) { data.append(contentsOf: $0) }
+        for item in items {
+            var le = item.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    private func encodeUInt32ArrayPayload(_ items: [UInt32]) -> Data {
+        var data = Data()
+        var countLE = UInt32(items.count).littleEndian
+        withUnsafeBytes(of: &countLE) { data.append(contentsOf: $0) }
+        for item in items {
+            var le = item.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    private func buildMockDeviceInfoPayload(
+        manufacturer: String = "realme",
+        model: String = "RMX3092",
+        deviceVersion: String = "1.0",
+        serialNumber: String = "AE9PH68T4DV86L9P",
+        operations: [UInt16] = [0x1001, 0x1002, 0x1003, 0x1004, 0x1005]
+    ) -> Data {
+        var d = Data()
+        var stdVer = UInt16(100).littleEndian
+        var extID = UInt32(6).littleEndian
+        var extVer = UInt16(100).littleEndian
+        var funcMode = UInt16(0).littleEndian
+
+        withUnsafeBytes(of: &stdVer) { d.append(contentsOf: $0) }
+        withUnsafeBytes(of: &extID) { d.append(contentsOf: $0) }
+        withUnsafeBytes(of: &extVer) { d.append(contentsOf: $0) }
+        d.append(encodePTPStringPayload("microsoft.com: 1.0; android.com: 1.0;"))
+        withUnsafeBytes(of: &funcMode) { d.append(contentsOf: $0) }
+        d.append(encodeUInt16ArrayPayload(operations))
+        d.append(encodeUInt16ArrayPayload([])) // events
+        d.append(encodeUInt16ArrayPayload([])) // devProps
+        d.append(encodeUInt16ArrayPayload([])) // captureFormats
+        d.append(encodeUInt16ArrayPayload([])) // imageFormats
+        d.append(encodePTPStringPayload(manufacturer))
+        d.append(encodePTPStringPayload(model))
+        d.append(encodePTPStringPayload(deviceVersion))
+        d.append(encodePTPStringPayload(serialNumber))
+        return d
+    }
+
+    private func buildMockStorageInfoPayload(
+        storageType: UInt16 = 0x0003,
+        filesystemType: UInt16 = 0x0002,
+        accessCapability: UInt16 = 0x0000,
+        maxCapacity: UInt64 = 128_000_000_000,
+        freeSpace: UInt64 = 42_500_000_000,
+        freeObjects: UInt32 = 1000,
+        description: String = "Internal shared storage",
+        volumeLabel: String = "Phone Storage"
+    ) -> Data {
+        var d = Data()
+        var st = storageType.littleEndian
+        var fs = filesystemType.littleEndian
+        var ac = accessCapability.littleEndian
+        var cap = maxCapacity.littleEndian
+        var free = freeSpace.littleEndian
+        var objs = freeObjects.littleEndian
+        withUnsafeBytes(of: &st) { d.append(contentsOf: $0) }
+        withUnsafeBytes(of: &fs) { d.append(contentsOf: $0) }
+        withUnsafeBytes(of: &ac) { d.append(contentsOf: $0) }
+        withUnsafeBytes(of: &cap) { d.append(contentsOf: $0) }
+        withUnsafeBytes(of: &free) { d.append(contentsOf: $0) }
+        withUnsafeBytes(of: &objs) { d.append(contentsOf: $0) }
+        d.append(encodePTPStringPayload(description))
+        d.append(encodePTPStringPayload(volumeLabel))
+        return d
+    }
+
+    func runMilestone33MTPConnectionAndStorageTests() async throws {
+        printHeader("M3.3: Native MTP Connection, PTP Session & Storage Discovery")
+
+        // 1. PTP Packet Serialization
+        let cmd = PTPContainer(type: .command, code: PTPOperationCode.openSession.rawValue, transactionID: 0, params: [1])
+        let serialized = cmd.serialize()
+        assertEqual(serialized.count, 16, "OpenSession command container serializes to 16 bytes.")
+        let parsedCmd = try PTPContainer.deserialize(from: serialized)
+        assertEqual(parsedCmd.length, 16, "Deserialized length matches 16.")
+        assertEqual(parsedCmd.type, PTPContainerType.command.rawValue, "Deserialized type is Command (1).")
+        assertEqual(parsedCmd.code, 0x1002, "Deserialized opcode is OpenSession (0x1002).")
+        assertEqual(parsedCmd.transactionID, 0, "OpenSession transactionID is strictly 0.")
+
+        // 2. PTP String Parsing (valid + malformed inputs)
+        var validStrReader = PTPPayloadReader(data: encodePTPStringPayload("RMX3092 🚀"))
+        assertEqual(try validStrReader.readString(), "RMX3092 🚀", "Valid UTF-16LE PTP string parsed accurately.")
+
+        var emptyStrReader = PTPPayloadReader(data: Data([0]))
+        assertEqual(try emptyStrReader.readString(), "", "Empty PTP string (count=0) parsed safely.")
+
+        do {
+            var missingNullReader = PTPPayloadReader(data: Data([2, 0x41, 0x00, 0x42, 0x00]))
+            _ = try missingNullReader.readString()
+            assertTrue(false, "Malformed PTP string without null terminator should throw.")
+        } catch let err as MTPError {
+            if case .malformedPayload = err {
+                assertTrue(true, "Malformed PTP string without null terminator rejected safely.")
+            } else {
+                assertTrue(false, "Expected malformedPayload, got \(err)")
+            }
+        }
+
+        do {
+            var overflowStrReader = PTPPayloadReader(data: Data([10, 0x41, 0x00]))
+            _ = try overflowStrReader.readString()
+            assertTrue(false, "Truncated PTP string should throw malformedPayload.")
+        } catch let err as MTPError {
+            if case .malformedPayload = err {
+                assertTrue(true, "Truncated PTP string rejected safely without crash.")
+            } else {
+                assertTrue(false, "Expected malformedPayload, got \(err)")
+            }
+        }
+
+        // 3. DeviceInfo, StorageIDs, StorageInfo Parsing
+        let devInfoPayload = buildMockDeviceInfoPayload()
+        let parsedDevInfo = try PTPPayloadDecoder.decodeDeviceInfo(from: devInfoPayload)
+        assertEqual(parsedDevInfo.manufacturer, "realme", "DeviceInfo manufacturer decoded.")
+        assertEqual(parsedDevInfo.model, "RMX3092", "DeviceInfo model decoded.")
+        assertEqual(parsedDevInfo.serialNumber, "AE9PH68T4DV86L9P", "DeviceInfo serial decoded.")
+        assertEqual(parsedDevInfo.operationsSupported.count, 5, "DeviceInfo supported operations decoded.")
+
+        let storageIDsPayload = encodeUInt32ArrayPayload([0x00010001, 0x00020001])
+        let decodedIDs = try PTPPayloadDecoder.decodeStorageIDs(from: storageIDsPayload)
+        assertEqual(decodedIDs, [0x00010001, 0x00020001], "StorageIDs array decoded accurately.")
+
+        let storage1Payload = buildMockStorageInfoPayload(
+            storageType: 0x0003,
+            filesystemType: 0x0002,
+            accessCapability: 0x0000,
+            maxCapacity: 128_000_000_000,
+            freeSpace: 42_500_000_000,
+            description: "Internal shared storage",
+            volumeLabel: "Internal"
+        )
+        let storage1 = try PTPPayloadDecoder.decodeStorageInfo(storageID: 0x00010001, from: storage1Payload)
+        assertEqual(storage1.id, 0x00010001, "StorageInfo preserves StorageID.")
+        assertEqual(storage1.storageType, .fixedRAM, "StorageType maps to .fixedRAM.")
+        assertEqual(storage1.filesystemType, .genericHierarchical, "FilesystemType maps to .genericHierarchical.")
+        assertEqual(storage1.accessCapability, .readWrite, "AccessCapability maps to .readWrite.")
+        assertEqual(storage1.maxCapacity, 128_000_000_000, "MaxCapacity matches bytes.")
+        assertEqual(storage1.freeSpaceInBytes, 42_500_000_000, "FreeSpaceInBytes matches bytes.")
+        assertEqual(storage1.storageDescription, "Internal shared storage", "StorageDescription parsed.")
+        assertEqual(storage1.volumeLabel, "Internal", "VolumeLabel parsed.")
+
+        // 4. Chunked PTP Container Deserialization + Transaction Sequencing + Multiple Storage Volumes
+        let mockTransport = MockMTPUSBPacketTransport(bulkInMaxPacketSize: 64, bulkOutMaxPacketSize: 16)
+        let storage2Payload = buildMockStorageInfoPayload(
+            storageType: 0x0004,
+            filesystemType: 0x0002,
+            accessCapability: 0x0001,
+            maxCapacity: 64_000_000_000,
+            freeSpace: 12_000_000_000,
+            description: "SD Card",
+            volumeLabel: "SanDisk 64G"
+        )
+        let observedTxIDs = Mutex<[UInt32]>([])
+        mockTransport.setResponder { packet in
+            guard let cmd = try? PTPContainer.deserialize(from: packet) else { return [] }
+            observedTxIDs.withLock { $0.append(cmd.transactionID) }
+
+            switch cmd.code {
+            case PTPOperationCode.openSession.rawValue:
+                let ok = PTPContainer(type: .response, code: PTPResponseCode.ok.rawValue, transactionID: cmd.transactionID).serialize()
+                return [ok]
+            case PTPOperationCode.getDeviceInfo.rawValue:
+                let dataCont = PTPContainer(type: PTPContainerType.data.rawValue, code: cmd.code, transactionID: cmd.transactionID, payload: devInfoPayload).serialize()
+                let respCont = PTPContainer(type: .response, code: PTPResponseCode.ok.rawValue, transactionID: cmd.transactionID).serialize()
+                // Fragment across multiple small chunks + trailing empty ZLP between containers
+                let mid = dataCont.count / 2
+                return [
+                    dataCont.subdata(in: 0..<5),
+                    dataCont.subdata(in: 5..<mid),
+                    dataCont.subdata(in: mid..<dataCont.count),
+                    Data(), // Simulated USB Bulk-IN ZLP
+                    respCont
+                ]
+            case PTPOperationCode.getStorageIDs.rawValue:
+                let dataCont = PTPContainer(type: PTPContainerType.data.rawValue, code: cmd.code, transactionID: cmd.transactionID, payload: storageIDsPayload).serialize()
+                let respCont = PTPContainer(type: .response, code: PTPResponseCode.ok.rawValue, transactionID: cmd.transactionID).serialize()
+                return [dataCont, respCont]
+            case PTPOperationCode.getStorageInfo.rawValue:
+                var sid: UInt32 = 0
+                if cmd.payload.count >= 4 {
+                    sid = cmd.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian }
+                }
+                let p = (sid == 0x00020001) ? storage2Payload : storage1Payload
+                let dataCont = PTPContainer(type: PTPContainerType.data.rawValue, code: cmd.code, transactionID: cmd.transactionID, payload: p).serialize()
+                let respCont = PTPContainer(type: .response, code: PTPResponseCode.ok.rawValue, transactionID: cmd.transactionID).serialize()
+                return [dataCont, respCont]
+            case PTPOperationCode.closeSession.rawValue:
+                let ok = PTPContainer(type: .response, code: PTPResponseCode.ok.rawValue, transactionID: cmd.transactionID).serialize()
+                return [ok]
+            default:
+                return []
+            }
+        }
+
+        let service = MTPConnectionService(transportFactory: { _ in mockTransport })
+        let stageRecorder = Mutex<[MTPConnectionStage]>([])
+
+        let sessionData = try await service.connect(
+            deviceID: "AE9PH68T4DV86L9P",
+            onStageChange: { stage in
+                stageRecorder.withLock { $0.append(stage) }
+            }
+        )
+
+        let recordedStagesBeforeDisconnect = stageRecorder.withLock { $0 }
+        assertEqual(sessionData.deviceInfo.model, "RMX3092", "Connected session populates DeviceInfo model.")
+        assertEqual(sessionData.storages.count, 2, "Multiple storage volumes discovered and parsed.")
+        assertEqual(sessionData.storages[0].volumeLabel, "Internal", "First storage volume label accurate.")
+        assertEqual(sessionData.storages[1].storageType, .removableRAM, "Second storage volume identifies Removable RAM SD Card.")
+        assertEqual(observedTxIDs.withLock { $0 }, [0, 1, 2, 3, 4], "Strict transaction ID sequencing enforced: OpenSession=0, GetDeviceInfo=1, GetStorageIDs=2, GetStorageInfo=3,4.")
+        assertTrue(mockTransport.zlpCount > 0, "ZLP sent when command packet matches bulkOutMaxPacketSize boundary (16 bytes).")
+        assertEqual(
+            recordedStagesBeforeDisconnect,
+            [.openingUSBDevice, .openingMTPInterface, .claimingInterface, .openingPTPSession, .readingDeviceInfo, .discoveringStorage, .connected],
+            "Exact connection stage progression emitted in order."
+        )
+
+        // 5. Disconnect & Repeated Connect/Disconnect
+        await service.disconnect { stage in
+            stageRecorder.withLock { $0.append(stage) }
+        }
+        let recordedStages = stageRecorder.withLock { $0 }
+        assertEqual(observedTxIDs.withLock { $0.last }, 5, "CloseSession used sequential TransactionID 5.")
+        assertTrue(!(await mockTransport.isConnected), "USB transport closed after disconnect.")
+        assertEqual(recordedStages.last, .disconnected, "Stage returns to .disconnected after disconnect.")
+        await service.disconnect() // Idempotent second disconnect
+        assertEqual(await service.stage, .disconnected, "Repeated disconnect remains idempotent and safe.")
+
+        // Reconnect cleanly
+        observedTxIDs.withLock { $0.removeAll() }
+        let reconnectData = try await service.connect(deviceID: "AE9PH68T4DV86L9P")
+        assertEqual(reconnectData.storages.count, 2, "Reconnection succeeds cleanly after disconnect.")
+        assertEqual(observedTxIDs.withLock { $0 }, [0, 1, 2, 3, 4], "Transaction IDs reset cleanly to 0 on fresh OpenSession.")
+
+        // 6. Unexpected USB Disconnection During Active Session
+        var unexpectedNotifyCalled = false
+        let vmForDisconnect = await MainActor.run {
+            AppViewModel(mtpConnectionService: service)
+        }
+        let mtpDesc = DeviceDescriptor(
+            id: "AE9PH68T4DV86L9P",
+            name: "RMX3092 (AE9PH68T4DV86L9P)",
+            model: "RMX3092",
+            connectionType: .usbMTP,
+            isSimulated: false,
+            status: .available
+        )
+        await vmForDisconnect.connectToDevice(mtpDesc)
+        // Fresh connect through ViewModel to attach VM callbacks
+        await service.disconnect()
+        await vmForDisconnect.connectSelectedMTPDevice()
+        assertEqual(await MainActor.run { vmForDisconnect.mtpConnectionStage }, .connected, "ViewModel transitions to .connected on explicit Connect.")
+        await mockTransport.simulateUnexpectedDisconnect()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let vmStageAfterUnplug = await MainActor.run { vmForDisconnect.mtpConnectionStage }
+        let vmErrAfterUnplug = await MainActor.run { vmForDisconnect.mtpErrorMessage }
+        if case .failed = vmStageAfterUnplug {
+            unexpectedNotifyCalled = true
+        }
+        assertTrue(unexpectedNotifyCalled, "ViewModel enters .failed state on unexpected USB disconnection.")
+        assertTrue(vmErrAfterUnplug != nil, "User-facing disconnection error set in ViewModel.")
+
+        // 7. Zero-Storage / Phone-Locked Handling
+        let lockedTransport = MockMTPUSBPacketTransport()
+        lockedTransport.setResponder { packet in
+            guard let cmd = try? PTPContainer.deserialize(from: packet) else { return [] }
+            switch cmd.code {
+            case PTPOperationCode.openSession.rawValue, PTPOperationCode.closeSession.rawValue:
+                return [PTPContainer(type: .response, code: PTPResponseCode.ok.rawValue, transactionID: cmd.transactionID).serialize()]
+            case PTPOperationCode.getDeviceInfo.rawValue:
+                return [
+                    PTPContainer(type: PTPContainerType.data.rawValue, code: cmd.code, transactionID: cmd.transactionID, payload: devInfoPayload).serialize(),
+                    PTPContainer(type: .response, code: PTPResponseCode.ok.rawValue, transactionID: cmd.transactionID).serialize()
+                ]
+            case PTPOperationCode.getStorageIDs.rawValue:
+                var countZero = UInt32(0).littleEndian
+                let zeroStoragePayload = withUnsafeBytes(of: &countZero) { Data($0) }
+                return [
+                    PTPContainer(type: PTPContainerType.data.rawValue, code: cmd.code, transactionID: cmd.transactionID, payload: zeroStoragePayload).serialize(),
+                    PTPContainer(type: .response, code: PTPResponseCode.ok.rawValue, transactionID: cmd.transactionID).serialize()
+                ]
+            default:
+                return []
+            }
+        }
+        let lockedService = MTPConnectionService(transportFactory: { _ in lockedTransport })
+        do {
+            _ = try await lockedService.connect(deviceID: "LOCKED-PHONE")
+            assertTrue(false, "Zero storage IDs should throw MTPError.phoneLocked.")
+        } catch let err as MTPError {
+            assertEqual(err, .phoneLocked, "Zero storage IDs throws .phoneLocked.")
+            assertEqual(err.localizedDescription, "Phone is locked. Please unlock screen and select File Transfer.", "Exact required user message reported for zero storage IDs.")
+            assertTrue(!(await lockedTransport.isConnected), "USB transport cleanly closed after phoneLocked failure.")
+            assertTrue(lockedTransport.closeCallCount >= 1, "Resource cleanup invoked on phoneLocked failure.")
+        }
+
+        // 8. AccessDenied (0x2019) Handling
+        let deniedTransport = MockMTPUSBPacketTransport()
+        deniedTransport.setResponder { packet in
+            guard let cmd = try? PTPContainer.deserialize(from: packet) else { return [] }
+            if cmd.code == PTPOperationCode.openSession.rawValue {
+                return [PTPContainer(type: .response, code: PTPResponseCode.accessDenied.rawValue, transactionID: cmd.transactionID).serialize()]
+            }
+            return [PTPContainer(type: .response, code: PTPResponseCode.ok.rawValue, transactionID: cmd.transactionID).serialize()]
+        }
+        let deniedService = MTPConnectionService(transportFactory: { _ in deniedTransport })
+        do {
+            _ = try await deniedService.connect(deviceID: "DENIED-PHONE")
+            assertTrue(false, "AccessDenied (0x2019) should throw MTPError.accessDenied.")
+        } catch let err as MTPError {
+            assertEqual(err, .accessDenied, "0x2019 maps cleanly to MTPError.accessDenied.")
+            assertTrue(!(await deniedTransport.isConnected), "USB transport cleaned up after 0x2019 failure.")
+        }
+
+        // 9. Failure Cleanup at Every Intermediate USB Stage & Exclusive Access
+        for failStage in [MTPConnectionStage.openingUSBDevice, .openingMTPInterface, .claimingInterface] {
+            let stageFailTransport = MockMTPUSBPacketTransport()
+            let errToThrow: MTPError = (failStage == .claimingInterface)
+                ? .exclusiveAccess(operation: "USBInterfaceOpen", code: Int32(bitPattern: 0xE00002C5))
+                : .usbError(operation: failStage.displayText, code: -1)
+            stageFailTransport.setOpenFailure(at: failStage, error: errToThrow)
+
+            let stageService = MTPConnectionService(transportFactory: { _ in stageFailTransport })
+            do {
+                _ = try await stageService.connect(deviceID: "FAIL-\(failStage.displayText)")
+                assertTrue(false, "Failure at \(failStage.displayText) should throw.")
+            } catch let err as MTPError {
+                assertEqual(err, errToThrow, "Exact error surfaced when failing at \(failStage.displayText).")
+                assertEqual(stageFailTransport.closeCallCount, 1, "close() called to clean up partial resources at \(failStage.displayText).")
+                if failStage == .claimingInterface {
+                    assertTrue(err.localizedDescription.contains("0xE00002C5"), "Exclusive access error includes 0xE00002C5.")
+                    assertTrue(err.localizedDescription.contains("Photos"), "Exclusive access guidance mentions conflicting apps.")
+                }
+            }
+        }
+
+        // 10. ViewModel Retry After Failure & Passive Discovery Guarantee
+        let retryTransport = MockMTPUSBPacketTransport()
+        retryTransport.setOpenFailure(at: .claimingInterface, error: MTPError.exclusiveAccess(operation: "USBInterfaceOpen", code: Int32(bitPattern: 0xE00002C5)))
+        retryTransport.setResponder { packet in
+            guard let cmd = try? PTPContainer.deserialize(from: packet) else { return [] }
+            switch cmd.code {
+            case PTPOperationCode.openSession.rawValue, PTPOperationCode.closeSession.rawValue:
+                return [PTPContainer(type: .response, code: PTPResponseCode.ok.rawValue, transactionID: cmd.transactionID).serialize()]
+            case PTPOperationCode.getDeviceInfo.rawValue:
+                return [
+                    PTPContainer(type: PTPContainerType.data.rawValue, code: cmd.code, transactionID: cmd.transactionID, payload: devInfoPayload).serialize(),
+                    PTPContainer(type: .response, code: PTPResponseCode.ok.rawValue, transactionID: cmd.transactionID).serialize()
+                ]
+            case PTPOperationCode.getStorageIDs.rawValue:
+                var countOne = UInt32(1).littleEndian
+                var sidOne = UInt32(0x00010001).littleEndian
+                var oneStoragePayload = Data()
+                withUnsafeBytes(of: &countOne) { oneStoragePayload.append(contentsOf: $0) }
+                withUnsafeBytes(of: &sidOne) { oneStoragePayload.append(contentsOf: $0) }
+                return [
+                    PTPContainer(type: PTPContainerType.data.rawValue, code: cmd.code, transactionID: cmd.transactionID, payload: oneStoragePayload).serialize(),
+                    PTPContainer(type: .response, code: PTPResponseCode.ok.rawValue, transactionID: cmd.transactionID).serialize()
+                ]
+            case PTPOperationCode.getStorageInfo.rawValue:
+                return [
+                    PTPContainer(type: PTPContainerType.data.rawValue, code: cmd.code, transactionID: cmd.transactionID, payload: storage1Payload).serialize(),
+                    PTPContainer(type: .response, code: PTPResponseCode.ok.rawValue, transactionID: cmd.transactionID).serialize()
+                ]
+            default:
+                return []
+            }
+        }
+        let vmRetry = await MainActor.run {
+            AppViewModel(mtpConnectionService: MTPConnectionService(transportFactory: { _ in retryTransport }))
+        }
+        await vmRetry.connectToDevice(mtpDesc)
+        assertEqual(retryTransport.openCallCount, 0, "Selecting MTP device remains 100% passive (zero USB open calls).")
+        await vmRetry.connectSelectedMTPDevice()
+        if case .failed = vmRetry.mtpConnectionStage {
+            assertTrue(true, "ViewModel transitions to .failed state on exclusive access.")
+        } else {
+            assertTrue(false, "Expected ViewModel .failed state.")
+        }
+        retryTransport.clearOpenFailure()
+        await vmRetry.connectSelectedMTPDevice() // Retry
+        assertEqual(await MainActor.run { vmRetry.mtpConnectionStage }, .connected, "Retry succeeds cleanly after transient USB conflict clears.")
+        assertEqual(await MainActor.run { vmRetry.mtpSessionData?.storages.count }, 1, "Retry populates storage card data.")
+    }
+
     func executeAll() async -> Bool {
         print("==================================================")
         print(" DroidBridge Milestone 2 Test Harness")
@@ -2230,6 +2644,9 @@ assertEqual(vm.currentPath, "/sdcard", "ViewModel current path initialized to /s
             
             // Milestone 3.2 Native MTP Device Discovery & ADB/MTP Coexistence Suite
             try await runMilestone32MTPDiscoveryAndCoexistenceTests()
+            
+            // Milestone 3.3 Native MTP Connection, PTP Session & Storage Discovery Suite
+            try await runMilestone33MTPConnectionAndStorageTests()
         } catch {
             print("\n❌ FATAL TEST HARNESS ERROR: \(error)")
             return false

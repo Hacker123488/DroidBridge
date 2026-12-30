@@ -13,7 +13,7 @@ DroidBridge is engineered as a free, open, and robust alternative to commercial 
 - **Tri-Mode Connectivity:**
   - **USB ADB (Android Debug Bridge) ✅ Implemented (M2):** `adb` CLI binary transport via safe `Foundation.Process` wrapper. Argument-array invocation only. Supports device discovery, authorization status, file listing, upload, download, directory creation, delete, and rename.
   - **Authorized Wireless ADB (Wi-Fi) 🔜 Planned (M2.1):** Cable-free pairing and two-way transfers via Android 11+ mDNS discovery and TLS pairing.
-  - **USB MTP (Media Transfer Protocol) 🔜 Planned (M3):** Hassle-free plug-and-play browsing of shared storage without enabling Developer Options.
+  - **USB MTP (Media Transfer Protocol) 🚧 Implemented (M3.2–M3.3):** Native macOS IOKit passive device discovery (M3.2) and explicit user-initiated MTP connection, PTP session establishment, device info retrieval, and storage volume discovery (M3.3) without enabling Developer Options. Object enumeration and read-only directory browsing are planned next (M3.4), with file transfers in subsequent milestones.
 - **Two-Way File & Directory Transfers:** Complete bidirectional read and write operations for files of any size (including full support for >4 GB files).
 - **macOS System & Finder Integration:**
   - Native **FileProvider** extension (`NSFileProviderReplicatedExtension`) allowing Android storage to mount as a drive in Finder.
@@ -54,11 +54,21 @@ File_Transfer/
 │   │   │   ├── ADBFileSystem.swift              # DeviceFileSystem via adb shell
 │   │   │   ├── ADBTransferService.swift         # TransferService via adb push/pull
 │   │   │   └── CompositeDeviceDiscoveryService.swift
+│   │   ├── MTP/                 # ✅ M3.2–M3.3: Native IOKit MTP discovery, session & storage
+│   │   │   ├── MTPUSBInterfaceInfo.swift        # Passive USB descriptor extraction
+│   │   │   ├── MTPDeviceIdentity.swift          # Canonical serial identity & ADB/MTP correlation
+│   │   │   ├── MTPUSBObserver.swift             # Event-driven IOKit USB observer
+│   │   │   ├── MTPDeviceDiscoveryService.swift  # Zero-open MTP discovery service
+│   │   │   ├── MTPModels.swift                  # Lifecycle stages, errors, device & storage models
+│   │   │   ├── PTPProtocol.swift                # PTP containers, payload decoders & session engine
+│   │   │   ├── MTPUSBTransport.swift            # Native IOKit COM USB packet transport
+│   │   │   └── MTPConnectionService.swift       # Serialized MTP connection & session manager
 │   │   └── Mock/                # MockDeviceTransport, MockADBCommandRunner (test doubles)
-│   └── DroidBridgeApp/          # Native SwiftUI desktop application
-│       └── App/                 # DroidBridgeApp entry point and ContentView
+│   ├── DroidBridgeApp/          # Native SwiftUI desktop application
+│   │   └── App/                 # DroidBridgeApp entry point and ContentView
+│   └── MTPVerify/               # ✅ M3.1.1: Standalone native MTP hardware POC executable
 ├── tests/                       # Unit and integration test suites
-│   └── DroidBridgeTestRunner/   # Standalone executable test runner (304 assertions, 24 suites)
+│   └── DroidBridgeTestRunner/   # Standalone executable test runner (418 assertions, 27 suites)
 ├── Package.swift                # Swift Package Manager manifest (macOS 15.0+, Swift 6)
 └── README.md                    # Project overview and roadmap
 ```
@@ -257,8 +267,19 @@ For detailed architectural schematics, see [`docs/architecture.md`](file:///Volu
     - **Level 4 (Physical Android Hardware):** Verified on connected physical Realme RMX3092 (`AE9PH68T4DV86L9P`): listed 52 items in `/sdcard/Download`, resolved files with multiple spaces (`Ae Ajnabee  Coke...mp3`), enumerated 1,050 files in `/sdcard/Download/Quick Share`, downloaded PDF with parens/spaces, and played audio with `AVPlayer` (duration: 259.68s).
 - [ ] **Milestone 2.3: Wireless ADB (Wi-Fi TLS Pairing)**
   - Cable-free pairing and two-way transfers via Android 11+ mDNS discovery and TLS pairing.
-- [ ] **Milestone 3: MTP USB Protocol Integration**
-  - Integration with `libmtp` / USB bulk endpoints with strict actor-based concurrency.
+- [x] **Milestone 3.1.1: Standalone Native MTP Proof of Concept**
+  - Isolated `MTPVerify` executable validating native IOKit COM USB communication and PTP handshake on physical hardware without third-party libraries.
+- [x] **Milestone 3.2: Native Passive MTP Device Discovery**
+  - Zero-open, event-driven IOKit USB interface discovery (`IOKitMTPUSBObserver`, `MTPDeviceDiscoveryService`).
+  - Canonical hardware identity correlation (`DeviceCorrelationManager`) matching USB and ADB serial numbers without duplicate entries while preserving ADB as the preferred active transport.
+- [x] **Milestone 3.3: Native MTP Connection, PTP Session & Storage Discovery**
+  - Explicit user-initiated MTP connection via `MTPConnectionService` and non-seizing `IOKitMTPUSBTransport` (USB interfaces are never opened during discovery).
+  - `PTPSessionEngine` supporting `OpenSession` (`0x1002`), `GetDeviceInfo` (`0x1001`), `GetStorageIDs` (`0x1004`), `GetStorageInfo` (`0x1005`), and `CloseSession` (`0x1003`) with bounds-checked payload/string parsing and ZLP handling.
+  - `ContentView` (`MTPDeviceDetailView`) displays Disconnected (**Connect**), Connecting (stage progress), Connected (device metadata, storage volume cards with capacity/free space, **Disconnect**), and Failed (error message + **Retry**) states.
+  - Existing ADB functionality remains fully supported and intact.
+  - Automated test harness: **418/418 assertions passing** across 27 test suites.
+- [ ] **Milestone 3.4: MTP Object Enumeration & Read-Only Directory Browsing** *(Next Planned Milestone)*
+  - `GetObjectHandles` (`0x1007`) and `GetObjectInfo` (`0x1008`) enumeration for read-only folder navigation; file uploads, downloads, rename, deletion, and folder creation remain for subsequent milestones.
 - [ ] **Milestone 4: Transfer Queue & Scheduler**
   - Progress calculation, speed monitoring, pause/resume, and collision resolution.
 - [ ] **Milestone 5: macOS UI & Finder Integration**
@@ -269,3 +290,4 @@ For detailed architectural schematics, see [`docs/architecture.md`](file:///Volu
 ## Ethical & Clean-Room Standards
 
 DroidBridge is developed under strict clean-room software engineering standards. All protocol communications (MTP and ADB) rely exclusively on publicly documented standards (ISO 15740 / PTP, AOSP Android Open Source Project specifications) and standard open-source libraries (`libusb`, `libmtp`). No proprietary code, trade secrets, or licensing mechanisms from commercial tools are incorporated.
+
